@@ -19,9 +19,9 @@ package org.apache.gluten.extension
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayTransform, Attribute, Concat, Expression, If, IsNull, KnownNotNull, LambdaFunction, Literal, NamedLambdaVariable, Upper}
+import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayTransform, Attribute, Concat, EqualNullSafe, Expression, If, IsNull, KnownNotNull, LambdaFunction, Literal, NamedLambdaVariable, Upper}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Count}
-import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter, PlanTest}
+import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti, LeftOuter, LeftSemi, PlanTest}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LocalRelation, LogicalPlan, Project}
 import org.apache.spark.sql.expression.RPCFunctionCall
 import org.apache.spark.sql.types.{ArrayType, StringType}
@@ -196,16 +196,53 @@ class RPCRulesSuite extends PlanTest {
     }
   }
 
-  test("an RPC call in a left join condition fails clearly") {
+  test("a left join with an RPC condition becomes joins on the distinct pairs") {
+    val tk = t.output.find(_.name == "k").get
+    val uk = u.output.find(_.name == "k2").get
+    val a = t.output.find(_.name == "a").get
     val d = u.output.find(_.name == "d").get
     val join = Join(
       t,
       u,
       LeftOuter,
-      Some(rpc(d) === "x"),
+      Some(tk === uk && rpc(Concat(Seq(a, d))) === "x"),
       org.apache.spark.sql.catalyst.plans.logical.JoinHint.NONE)
-    val e = intercept[AnalysisException](NormalizeRPCPositions(join))
-    assert(e.getMessage.contains("LEFT OUTER join"))
+    val out = NormalizeRPCPositions(join)
+    assert(out.output == join.output)
+    val joins = out.collect { case j: Join => j }
+    // The pairs (an inner join of the distinct values), the matched right rows, the left join.
+    assert(joins.map(_.joinType).toSet == Set(Inner, LeftOuter), out)
+    joins.filter(_.joinType == LeftOuter).foreach(
+      j => assert(!RPCRules.containsRPC(j.condition.get)))
+    val rpcFilter = out.collect { case f: Filter if RPCRules.containsRPC(f.condition) => f }
+    assert(rpcFilter.size == 1, out)
+    // The call is over the distinct values: the filter's input is the inner join of two aggregates.
+    rpcFilter.head.child match {
+      case Join(_: Aggregate, _: Aggregate, Inner, Some(cond), _) =>
+        assert(!RPCRules.containsRPC(cond))
+      case other => fail(s"unexpected pair relation:\n$other")
+    }
+    assert(calls(out).size == 1)
+    ExtractRPCCalls(out.analyze)
+  }
+
+  test("left semi and anti joins with an RPC condition: a null-safe join back to the pairs") {
+    val a = t.output.find(_.name == "a").get
+    val d = u.output.find(_.name == "d").get
+    Seq(LeftSemi, LeftAnti).foreach {
+      jt =>
+        val join = Join(
+          t,
+          u,
+          jt,
+          Some(rpc(Concat(Seq(a, d))) === "x"),
+          org.apache.spark.sql.catalyst.plans.logical.JoinHint.NONE)
+        val out = NormalizeRPCPositions(join)
+        assert(out.output == t.output)
+        val back = out.collect { case j: Join if j.joinType == jt => j }
+        assert(back.size == 1)
+        assert(back.head.condition.exists(_.isInstanceOf[EqualNullSafe]), back.head)
+    }
   }
 
   // PushDownPastRPC

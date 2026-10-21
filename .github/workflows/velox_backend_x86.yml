@@ -1320,6 +1320,7 @@ jobs:
               org.apache.spark.sql.expression.RpcLibraryResolverSuite \
               org.apache.gluten.execution.VeloxRpcAnsiSuite \
               org.apache.gluten.execution.VeloxRpcFunctionSuite \
+              org.apache.gluten.execution.VeloxRpcJoinSuite \
               org.apache.gluten.execution.VeloxRpcRateLimiterSuite; do
             echo "Running $suite"
             $MVN_CMD test -pl backends-velox -Pspark-3.5 -Pbackends-velox -Pjava-17 -Prpc -Dtest=none -DfailIfNoTests=false \

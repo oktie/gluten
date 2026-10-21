@@ -66,15 +66,18 @@ moves one across a join), with the return type of the first signature of that ar
 
 1. `NormalizeRPCPositions` (post-hoc resolution) moves calls out of aggregate-function arguments
    into a projection below the aggregate, and the RPC conjuncts of an inner or cross join
-   condition into a filter above the join. A call in any other join condition fails analysis.
+   condition into a filter above the join. A left, right or full outer, semi, anti or existence
+   join whose condition holds a call is rewritten by `RewriteRPCJoins` (below).
+   `RewriteRPCPredicateSubqueries` (optimizer) does the same for a correlated `EXISTS`,
+   `NOT EXISTS` or `IN` subquery whose condition holds a call: Spark turns those into joins only
+   after step 3. A `NOT IN` with such a call fails analysis.
 2. `PushDownPastRPC` (optimizer) pushes deterministic conjuncts that do not read an RPC result
    below a projection holding RPC calls; and, for a filter that calls an RPC function itself,
    evaluates its deterministic, call-free conjuncts first, in a filter below.
 3. `ExtractRPCCalls` (pre-CBO) gives each call its own `RPCEval` node, whose arguments are
    attributes or literals of a projection below it. Inner calls go first; equal calls are not
    merged. A call inside a lambda function stays where it is. A call that reads a column its
-   operator's input lacks fails analysis; in Spark 3.5 that is a call in a correlated `EXISTS` or
-   `IN` subquery, which decorrelation turns into a semi or anti join condition.
+   operator's input lacks fails analysis (a correlated subquery that the rewrite does not cover).
    `PushLimitBelowRPC` (pre-CBO, after it) pushes a `LocalLimit` below the calls of a projection,
    as Spark's `LimitPushDown` does for Python UDFs: an `RPCEval` returns a row per input row.
 4. `RPCEval` is planned as `RPCEvalExec` and offloaded to `RPCEvalExecTransformer`, which emits a
@@ -96,6 +99,24 @@ moves one across a join), with the return type of the first signature of that ar
 A call left inside a lambda runs as a scalar function of the same name, which the library must
 register with Velox's function registry, if `rpc.allowScalarFallback` is true.
 
+### Outer, semi and anti joins
+
+The condition `c` of `L join R` reads columns `lc` of `L` and `rc` of `R`. `RewriteRPCJoins`
+computes the value pairs that satisfy it once, over the distinct values of those columns, as an
+inner join followed by a filter that holds the calls:
+
+```
+P = Filter(RPC conjuncts of c, Join(distinct lc of L, distinct rc of R, Inner, other conjuncts of c))
+```
+
+and joins the sides back to `P` with null-safe equality on `lc` and `rc`: a left semi join is
+`L ⋉ P`, a left anti join `L ▷ P` (an existence join likewise), a left outer join `L ⟕ (P ⋈ R)`,
+a right outer join `(L ⋈ P) ⟖ R`, and a full outer join `(L ⟕ P) ⟗ R` (only left rows that
+found a pair match). Each matching pair of rows comes out once, as with the original join, and
+each distinct value pair is sent to the function once. A side that is read twice is copied when
+it is deterministic and shared through a CTE when it is not (it holds a call itself), so that its
+calls run once per row.
+
 ## Supported positions
 
 | Position | How the call runs |
@@ -105,7 +126,8 @@ register with Velox's function registry, if `rpc.allowScalarFallback` is true.
 | Window-function argument, partition or order expression | RPC operator (Spark pre-projects it) |
 | Inner or cross join condition, or `WHERE` over a join | RPC operator, in a filter above the join |
 | Lambda body | Native scalar function, with `rpc.allowScalarFallback=true` |
-| Left, right, full outer, semi or anti join condition; correlated subquery | Fails analysis |
+| Left, right, full outer, semi or anti join condition; correlated `EXISTS`, `NOT EXISTS`, `IN` | RPC operator, over the distinct value pairs (`RewriteRPCJoins`) |
+| Correlated `NOT IN` | Fails analysis |
 
 ## Output order
 

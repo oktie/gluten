@@ -18,7 +18,7 @@ package org.apache.gluten.component
 
 import org.apache.gluten.backendsapi.velox.VeloxBackend
 import org.apache.gluten.config.GlutenConfig
-import org.apache.gluten.extension.{ExtractRPCCalls, KeepLimitInRPCStage, NormalizeRPCPositions, OffloadRPCEval, PushDownPastRPC, PushLimitBelowRPC, RPCEvalOffloadGuard, RPCEvalStrategy, ShuffleRPCResultsBeforeRangeExchange}
+import org.apache.gluten.extension.{ExtractRPCCalls, KeepLimitInRPCStage, NormalizeRPCPositions, OffloadRPCEval, PushDownPastRPC, PushLimitBelowRPC, RewriteRPCPredicateSubqueries, RPCEvalOffloadGuard, RPCEvalStrategy, ShuffleRPCResultsBeforeRangeExchange}
 import org.apache.gluten.extension.columnar.heuristic.HeuristicTransform
 import org.apache.gluten.extension.columnar.validator.Validators
 import org.apache.gluten.extension.injector.Injector
@@ -43,6 +43,7 @@ class VeloxRpcComponent extends Component {
     RPCFunctionResolver.getFunctionDescriptions.foreach(injector.spark.injectFunction)
 
     injector.spark.injectPostHocResolutionRule(_ => NormalizeRPCPositions)
+    injector.spark.injectOptimizerRule(_ => RewriteRPCPredicateSubqueries)
     injector.spark.injectOptimizerRule(_ => PushDownPastRPC)
     injector.spark.injectPreCBORule(_ => ExtractRPCCalls)
     injector.spark.injectPreCBORule(_ => PushLimitBelowRPC)

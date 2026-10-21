@@ -137,10 +137,11 @@ class VeloxRpcFunctionSuite extends VeloxRpcSuiteBase {
     }
   }
 
-  test("an RPC call in a left join condition fails clearly") {
-    val e = intercept[Exception](
-      spark.sql("SELECT * FROM t LEFT JOIN u ON t.k = u.k AND demo_rpc(u.d) = 'x'").collect())
-    assert(messages(e).exists(_.contains("LEFT OUTER join")), messages(e))
+  test("an RPC call in a left join condition") {
+    checkRpc(
+      "SELECT t.k, u.d FROM t LEFT JOIN u ON t.k = u.k AND demo_rpc(u.d) = 'demo: d3'",
+      (0 until 8).map(i => Row(i, if (i == 3) "d3" else null)),
+      numCalls = 1)
   }
 
   test("a Parquet table: native scan, then the RPC operator") {
@@ -248,13 +249,11 @@ class VeloxRpcFunctionSuite extends VeloxRpcSuiteBase {
     assert(requestCount(nested) == 4, nested.queryExecution.executedPlan)
   }
 
-  test("an RPC call in a correlated EXISTS subquery fails clearly") {
-    val e = intercept[Exception](
-      spark
-        .sql(
-          "SELECT k FROM t WHERE EXISTS (SELECT 1 FROM u WHERE demo_rpc(concat(t.a, u.d)) = 'x')")
-        .collect())
-    assert(messages(e).exists(_.contains("correlated subquery")), messages(e))
+  test("an RPC call in a correlated EXISTS subquery") {
+    checkRpc(
+      "SELECT k FROM t WHERE EXISTS (SELECT 1 FROM u WHERE demo_rpc(concat(t.a, u.d)) = 'demo: a1d2')",
+      Seq(Row(1)),
+      numCalls = 1)
   }
 
   test("PER_ROW and BATCH with batch sizes 0 and 16 return the same rows") {

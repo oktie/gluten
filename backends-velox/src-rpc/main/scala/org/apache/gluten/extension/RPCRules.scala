@@ -52,7 +52,8 @@ object RPCRules {
  *     expressions.)
  *   - The RPC conjuncts of an inner or cross join condition move into a `Filter` above the join, as
  *     Presto's filter rewrite does; the join keeps the other conjuncts.
- *   - An RPC call in any other join condition fails here with a clear message.
+ *   - A left, right or full outer, semi or anti join whose condition holds an RPC call is rewritten
+ *     by [[RewriteRPCJoins]] into joins whose conditions hold none.
  */
 object NormalizeRPCPositions extends Rule[LogicalPlan] with PredicateHelper {
   import RPCRules._
@@ -66,11 +67,15 @@ object NormalizeRPCPositions extends Rule[LogicalPlan] with PredicateHelper {
       val (rpcConjuncts, rest) = splitConjunctivePredicates(condition).partition(containsRPC)
       Filter(rpcConjuncts.reduce(And), j.copy(condition = rest.reduceOption(And)))
 
+    case j @ Join(_, _, joinType, Some(condition), _)
+        if j.resolved && containsRPC(condition) && RewriteRPCJoins.canRewrite(joinType) =>
+      RewriteRPCJoins(j)
+
     case j @ Join(_, _, joinType, Some(condition), _) if j.resolved && containsRPC(condition) =>
       val call = condition.collectFirst { case c: RPCFunctionCall => c }.get
       fail(
         s"RPC function ${call.name} cannot be called in the condition of a " +
-          s"${joinType.sql} join; only inner and cross join conditions can hold an RPC call.")
+          s"${joinType.sql} join.")
   }
 
   private def aggregateArgumentHasRPC(e: Expression): Boolean = e.exists {
