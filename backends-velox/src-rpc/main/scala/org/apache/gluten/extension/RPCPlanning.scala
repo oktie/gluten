@@ -22,10 +22,12 @@ import org.apache.gluten.execution.{GlutenPlan, LimitExecTransformer, RPCEvalExe
 import org.apache.gluten.extension.columnar.FallbackTags
 import org.apache.gluten.extension.columnar.offload.OffloadSingleNode
 
+import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.plans.physical.{RangePartitioning, RoundRobinPartitioning}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.{CollectLimitExec, SparkPlan, SparkStrategy}
+import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
 import org.apache.spark.sql.execution.exchange.{REPARTITION_BY_NUM, ShuffleExchangeExec}
 import org.apache.spark.sql.expression.{RPCFunctionCall, RPCFunctionResolver, UserDefinedAggregateFunction}
 
@@ -138,7 +140,8 @@ object KeepLimitInRPCStage extends Rule[SparkPlan] {
  * input plan once more: each call in it is sent twice, and, as calls are nondeterministic, the
  * sample may not even see the rows that are later shuffled. A round-robin exchange under the range
  * exchange materializes the calls' results once; the sampling job and the range shuffle both read
- * them.
+ * them. An aggregation with an aggregate function of an RPC library counts as a call: such a
+ * function may call a service when it produces its result.
  */
 object ShuffleRPCResultsBeforeRangeExchange extends Rule[SparkPlan] {
   override def apply(plan: SparkPlan): SparkPlan = plan.transformUp {
@@ -153,6 +156,12 @@ object ShuffleRPCResultsBeforeRangeExchange extends Rule[SparkPlan] {
   private def computesRPC(plan: SparkPlan): Boolean = plan match {
     case _: ShuffleExchangeExec => false
     case _: RPCEvalExec | _: RPCEvalExecTransformer => true
+    case a: BaseAggregateExec if a.aggregateExpressions.exists(isLibraryAggregate) => true
     case p => p.children.exists(computesRPC)
+  }
+
+  private def isLibraryAggregate(e: AggregateExpression): Boolean = e.aggregateFunction match {
+    case f: UserDefinedAggregateFunction => RPCFunctionResolver.aggregateNames.contains(f.name)
+    case _ => false
   }
 }

@@ -123,6 +123,23 @@ class VeloxRpcAggregateSuite extends VeloxRpcSuiteBase {
       Seq(Row(0, "x"), Row(1, joined(Seq("c1", "c3", "c5", "c7")))))
   }
 
+  test("a global ORDER BY over its result runs the final aggregation once") {
+    Seq("true", "false").foreach {
+      aqe =>
+        withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe) {
+          val df = spark.sql("SELECT k % 4 AS g, demo_agg(a) AS s FROM t GROUP BY k % 4 ORDER BY s")
+          checkAnswer(df, (0 until 4).map(g => Row(g, joined(Seq(s"a$g", s"a${g + 4}")))))
+          // The range exchange's sampling job reads the shuffled results instead of running the
+          // final aggregation again: 4 groups are produced once.
+          val finalRows = aggregates(df)
+            .filter(_.aggregateExpressions.exists(_.mode.toString == "Final"))
+            .map(_.metrics("aggOutputRows").value)
+            .sum
+          assert(finalRows == 4, s"aqe=$aqe ${df.queryExecution.executedPlan}")
+        }
+    }
+  }
+
   test("a wrong number of arguments fails analysis") {
     val e = intercept[Exception](spark.sql("SELECT demo_agg(a, b) FROM t").collect())
     assert(messages(e).exists(_.contains("demo_agg takes no 2 arguments")), messages(e))
