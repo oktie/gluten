@@ -107,6 +107,22 @@ register with Velox's function registry, if `rpc.allowScalarFallback` is true.
 | Lambda body | Native scalar function, with `rpc.allowScalarFallback=true` |
 | Left, right, full outer, semi or anti join condition; correlated subquery | Fails analysis |
 
+## Aggregate functions
+
+An aggregate function that a library registers in Velox's aggregate function registry while it
+loads (in `registerExtensions()`, say) is also callable by name. It runs natively in Gluten's hash
+aggregation, as a UDAF does: the partial step as `<name>_partial` and the final step as
+`<name>_merge_extract_<type>`, so the library must register it **with companion functions**. Its
+signature must have a concrete intermediate and return type (argument types may be type variables,
+which native validation binds); other signatures are not exported. Spark's buffer is the
+intermediate type, so the partial aggregation's output crosses the shuffle as that value.
+
+`GROUP BY`, global aggregates, `GROUPING SETS`, `HAVING`, `FILTER (WHERE …)` and `DISTINCT` work. An
+aggregation that falls back to vanilla Spark (an argument type the function does not take, say) fails
+with the function's name and the validation message: the function has no JVM implementation. A global
+`ORDER BY` over the aggregate's result runs the final aggregation once, as for an RPC call. The
+function's own runtime stats stay in the aggregation operator's native stats.
+
 ## Output order
 
 In `PER_ROW` mode the operator emits rows as their requests complete, so `RPCEvalExecTransformer`
