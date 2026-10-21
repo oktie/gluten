@@ -21,6 +21,7 @@
 #include <limits>
 #include <string>
 #include "TypeUtils.h"
+#include "rpc/RpcLibraryLoader.h"
 #include "udf/UdfLoader.h"
 #include "utils/Common.h"
 #include "velox/exec/Aggregate.h"
@@ -1448,6 +1449,9 @@ bool SubstraitToVeloxPlanValidator::validate(const ::substrait::AggregateRel& ag
       "bitmapaggregator"};
 
   auto udafFuncs = UdfLoader::getInstance()->getRegisteredUdafNames();
+  for (const auto& name : RpcLibraryLoader::instance().aggregateFunctionNames()) {
+    udafFuncs.insert(name);
+  }
 
   for (const auto& funcSpec : funcSpecs) {
     auto funcName = SubstraitParser::getNameBeforeDelimiter(funcSpec);

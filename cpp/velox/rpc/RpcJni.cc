@@ -22,7 +22,9 @@
 
 #include "jni/JniCommon.h"
 #include "jni/JniError.h"
+#include "rpc/RpcLibraryLoader.h"
 #include "substrait/VeloxToSubstraitType.h"
+#include "velox/exec/Aggregate.h"
 #include "velox/expression/SignatureBinder.h"
 #include "velox/expression/rpc/AsyncRPCFunctionRegistry.h"
 
@@ -38,6 +40,23 @@ std::string serialize(const facebook::velox::TypePtr& type) {
   std::string output;
   convertor.toSubstraitType(arena, type).SerializeToString(&output);
   return output;
+}
+
+// The serialized struct of the argument types that use no type variable, and
+// one flag per argument saying whether its type is in that struct.
+std::pair<std::string, std::vector<bool>> concreteArguments(const facebook::velox::exec::FunctionSignature& signature) {
+  using facebook::velox::exec::SignatureBinder;
+  std::vector<facebook::velox::TypePtr> concreteArgTypes;
+  std::vector<bool> argIsConcrete;
+  argIsConcrete.reserve(signature.argumentTypes().size());
+  for (const auto& argType : signature.argumentTypes()) {
+    auto type = SignatureBinder::tryResolveType(argType, signature.variables(), {});
+    argIsConcrete.push_back(type != nullptr);
+    if (type != nullptr) {
+      concreteArgTypes.push_back(std::move(type));
+    }
+  }
+  return {serialize(facebook::velox::ROW(std::move(concreteArgTypes))), std::move(argIsConcrete)};
 }
 
 jbyteArray toByteArray(JNIEnv* env, const std::string& bytes) {
@@ -59,21 +78,11 @@ std::optional<RpcSignatureExport> toRpcSignatureExport(
     return std::nullopt;
   }
 
-  std::vector<facebook::velox::TypePtr> concreteArgTypes;
-  std::vector<bool> argIsConcrete;
-  argIsConcrete.reserve(signature.argumentTypes().size());
-  for (const auto& argType : signature.argumentTypes()) {
-    auto type = SignatureBinder::tryResolveType(argType, signature.variables(), {});
-    argIsConcrete.push_back(type != nullptr);
-    if (type != nullptr) {
-      concreteArgTypes.push_back(std::move(type));
-    }
-  }
-
+  auto [concreteArgTypes, argIsConcrete] = concreteArguments(signature);
   return RpcSignatureExport{
       name,
       serialize(returnType),
-      serialize(facebook::velox::ROW(std::move(concreteArgTypes))),
+      std::move(concreteArgTypes),
       std::move(argIsConcrete),
       signature.variableArity(),
       deterministic};
@@ -87,6 +96,46 @@ std::vector<RpcSignatureExport> rpcSignatureExports() {
       if (!exported.has_value()) {
         LOG(WARNING) << "Not exporting signature " << signature->toString() << " of RPC function " << entry.name
                      << ": its return type depends on a type variable.";
+        continue;
+      }
+      exports.push_back(std::move(*exported));
+    }
+  }
+  return exports;
+}
+
+std::optional<RpcAggregateSignatureExport> toRpcAggregateSignatureExport(
+    const std::string& name,
+    const facebook::velox::exec::AggregateFunctionSignature& signature) {
+  using facebook::velox::exec::SignatureBinder;
+  const auto returnType = SignatureBinder::tryResolveType(signature.returnType(), signature.variables(), {});
+  const auto intermediateType =
+      SignatureBinder::tryResolveType(signature.intermediateType(), signature.variables(), {});
+  if (returnType == nullptr || intermediateType == nullptr) {
+    return std::nullopt;
+  }
+  auto [concreteArgTypes, argIsConcrete] = concreteArguments(signature);
+  return RpcAggregateSignatureExport{
+      name,
+      serialize(returnType),
+      serialize(intermediateType),
+      std::move(concreteArgTypes),
+      std::move(argIsConcrete),
+      signature.variableArity()};
+}
+
+std::vector<RpcAggregateSignatureExport> rpcAggregateSignatureExports() {
+  std::vector<RpcAggregateSignatureExport> exports;
+  for (const auto& name : RpcLibraryLoader::instance().aggregateFunctionNames()) {
+    const auto signatures = facebook::velox::exec::getAggregateFunctionSignatures(name);
+    if (!signatures.has_value()) {
+      continue;
+    }
+    for (const auto& signature : *signatures) {
+      auto exported = toRpcAggregateSignatureExport(name, *signature);
+      if (!exported.has_value()) {
+        LOG(WARNING) << "Not exporting signature " << signature->toString() << " of aggregate function " << name
+                     << ": its return or intermediate type depends on a type variable.";
         continue;
       }
       exports.push_back(std::move(*exported));
@@ -120,6 +169,33 @@ void jniRegisterRpcFunctionSignatures(JNIEnv* env) {
         signature.deterministic);
     env->DeleteLocalRef(name);
     env->DeleteLocalRef(returnType);
+    env->DeleteLocalRef(argTypes);
+    env->DeleteLocalRef(argIsConcrete);
+    checkException(env);
+  }
+
+  jmethodID registerAggregateMethod =
+      getMethodIdOrError(env, resolverClass, "registerRPCAggregateFunction", "(Ljava/lang/String;[B[B[B[ZZ)V");
+  for (const auto& signature : rpcAggregateSignatureExports()) {
+    jstring name = env->NewStringUTF(signature.name.c_str());
+    jbyteArray returnType = toByteArray(env, signature.returnType);
+    jbyteArray intermediateType = toByteArray(env, signature.intermediateType);
+    jbyteArray argTypes = toByteArray(env, signature.concreteArgTypes);
+    jbooleanArray argIsConcrete = env->NewBooleanArray(signature.argIsConcrete.size());
+    std::vector<jboolean> flags(signature.argIsConcrete.begin(), signature.argIsConcrete.end());
+    env->SetBooleanArrayRegion(argIsConcrete, 0, flags.size(), flags.data());
+    env->CallVoidMethod(
+        instance,
+        registerAggregateMethod,
+        name,
+        returnType,
+        intermediateType,
+        argTypes,
+        argIsConcrete,
+        signature.variableArity);
+    env->DeleteLocalRef(name);
+    env->DeleteLocalRef(returnType);
+    env->DeleteLocalRef(intermediateType);
     env->DeleteLocalRef(argTypes);
     env->DeleteLocalRef(argIsConcrete);
     checkException(env);

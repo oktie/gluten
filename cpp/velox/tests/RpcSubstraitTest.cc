@@ -57,6 +57,7 @@
 #include "substrait/plan.pb.h"
 #include "utils/Exception.h"
 #include "velox/core/PlanNode.h"
+#include "velox/exec/Aggregate.h"
 #include "velox/expression/FunctionSignature.h"
 #include "velox/expression/rpc/AsyncRPCFunctionRegistry.h"
 
@@ -550,6 +551,50 @@ TEST_F(RpcSubstraitTest, signatureExport) {
   for (const auto* name : {"demo_rpc", "demo_batch_rpc", "demo_failing_batch_rpc"}) {
     EXPECT_EQ(names.count(name), 1) << name;
   }
+}
+
+// An aggregate function a library registers is exported with its intermediate
+// type; one whose intermediate or return type is a type variable is not, and
+// neither are the companion functions nor the aggregates of Velox itself.
+TEST_F(RpcSubstraitTest, aggregateSignatureExport) {
+  using exec::AggregateFunctionSignatureBuilder;
+  auto parse = [](const std::string& bytes) {
+    ::substrait::Type type;
+    EXPECT_TRUE(type.ParseFromString(bytes));
+    return SubstraitParser::parseType(type);
+  };
+
+  auto generic = toRpcAggregateSignatureExport(
+      "f",
+      *AggregateFunctionSignatureBuilder()
+           .typeVariable("P")
+           .returnType("varchar")
+           .intermediateType("varchar")
+           .argumentType("P")
+           .argumentType("varchar")
+           .build());
+  ASSERT_TRUE(generic.has_value());
+  EXPECT_EQ(parse(generic->returnType)->toString(), "VARCHAR");
+  EXPECT_EQ(parse(generic->intermediateType)->toString(), "VARCHAR");
+  EXPECT_EQ(parse(generic->concreteArgTypes)->toString(), "ROW<\"\":VARCHAR>");
+  EXPECT_EQ(generic->argIsConcrete, (std::vector<bool>{false, true}));
+
+  EXPECT_FALSE(toRpcAggregateSignatureExport(
+                   "g",
+                   *AggregateFunctionSignatureBuilder()
+                        .typeVariable("E")
+                        .returnType("bigint")
+                        .intermediateType("array(E)")
+                        .argumentType("E")
+                        .build())
+                   .has_value());
+
+  std::set<std::string> names;
+  for (const auto& exported : rpcAggregateSignatureExports()) {
+    names.insert(exported.name);
+  }
+  EXPECT_EQ(names, std::set<std::string>{"demo_agg"});
+  EXPECT_TRUE(exec::getAggregateFunctionSignatures("demo_agg_partial").has_value());
 }
 
 // An RPC function library named by GLUTEN_RPC_TEST_PLUGIN, run through a

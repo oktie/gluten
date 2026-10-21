@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.plans.physical.{RangePartitioning, RoundRob
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.{CollectLimitExec, SparkPlan, SparkStrategy}
 import org.apache.spark.sql.execution.exchange.{REPARTITION_BY_NUM, ShuffleExchangeExec}
-import org.apache.spark.sql.expression.RPCFunctionCall
+import org.apache.spark.sql.expression.{RPCFunctionCall, RPCFunctionResolver, UserDefinedAggregateFunction}
 
 /** Plans an `RPCEval` as an `RPCEvalExec`, which Gluten offloads. */
 object RPCEvalStrategy extends SparkStrategy {
@@ -46,8 +46,9 @@ case class OffloadRPCEval() extends OffloadSingleNode {
 
 /**
  * Fails the query if an RPC call was not offloaded: it has no JVM implementation. This covers an
- * `RPCEvalExec` that failed native validation, and a call left for the scalar path in an operator
- * that stayed in vanilla Spark (for example because the scalar path is not allowed).
+ * `RPCEvalExec` that failed native validation, a call left for the scalar path in an operator that
+ * stayed in vanilla Spark (for example because the scalar path is not allowed), and an aggregate
+ * function of an RPC library in an aggregation that stayed in vanilla Spark.
  */
 object RPCEvalOffloadGuard extends Rule[SparkPlan] {
   override def apply(plan: SparkPlan): SparkPlan = {
@@ -63,6 +64,19 @@ object RPCEvalOffloadGuard extends Rule[SparkPlan] {
               s"RPC function ${call.name} in ${p.nodeName} could not be offloaded to the Velox " +
                 s"backend${reason(p)}")
         }
+        p.expressions
+          .flatMap(_.collect {
+            case f: UserDefinedAggregateFunction
+                if RPCFunctionResolver.aggregateNames.contains(f.name) =>
+              f
+          })
+          .headOption
+          .foreach {
+            f =>
+              throw new GlutenException(
+                s"Aggregate function ${f.name} in ${p.nodeName} could not be offloaded to the " +
+                  s"Velox backend${reason(p)}")
+          }
     }
     plan
   }

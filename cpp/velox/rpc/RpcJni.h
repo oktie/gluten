@@ -54,7 +54,36 @@ std::optional<RpcSignatureExport> toRpcSignatureExport(
 // return type is not concrete are skipped with a warning.
 std::vector<RpcSignatureExport> rpcSignatureExports();
 
-// Sends rpcSignatureExports() to org.apache.spark.sql.expression.RPCFunctionResolver.
+// One signature of an aggregate function registered by an RPC library. As for
+// an RPC function, argument types may be type variables; the return and the
+// intermediate type must be concrete, since the JVM plans the partial
+// aggregation's output from the intermediate type.
+struct RpcAggregateSignatureExport {
+  std::string name;
+  // Substrait-serialized return type.
+  std::string returnType;
+  // Substrait-serialized intermediate type.
+  std::string intermediateType;
+  // Substrait-serialized struct of the concrete argument types, in order.
+  std::string concreteArgTypes;
+  // One entry per argument: true if its type is in concreteArgTypes.
+  std::vector<bool> argIsConcrete;
+  bool variableArity;
+};
+
+// Converts one aggregate signature, or returns nullopt if its return or
+// intermediate type is not concrete.
+std::optional<RpcAggregateSignatureExport> toRpcAggregateSignatureExport(
+    const std::string& name,
+    const facebook::velox::exec::AggregateFunctionSignature& signature);
+
+// Every exportable signature of the aggregate functions the RPC libraries
+// registered (RpcLibraryLoader::aggregateFunctionNames()). Other signatures are
+// skipped with a warning.
+std::vector<RpcAggregateSignatureExport> rpcAggregateSignatureExports();
+
+// Sends rpcSignatureExports() and rpcAggregateSignatureExports() to
+// org.apache.spark.sql.expression.RPCFunctionResolver.
 void jniRegisterRpcFunctionSignatures(JNIEnv* env);
 
 } // namespace gluten

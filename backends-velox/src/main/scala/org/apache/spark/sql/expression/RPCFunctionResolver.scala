@@ -23,7 +23,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
-import org.apache.spark.sql.catalyst.expressions.{Expression, ExpressionInfo}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression, ExpressionInfo}
 import org.apache.spark.sql.types.{DataType, StructType}
 
 import java.util.Locale
@@ -52,12 +52,36 @@ case class RPCFunctionSignature(
 }
 
 /**
+ * One signature of an aggregate function registered by a library loaded through `rpcLibraryPaths`.
+ * As for an RPC function, argument types may be type variables (`None`); the intermediate type,
+ * which the partial aggregation outputs, is concrete.
+ */
+case class RPCAggregateFunctionSignature(
+    returnType: DataType,
+    intermediateType: DataType,
+    argTypes: Seq[Option[DataType]],
+    variableArity: Boolean) {
+
+  def arityMatches(numArgs: Int): Boolean =
+    if (variableArity) numArgs >= argTypes.size - 1 else numArgs == argTypes.size
+
+  override def toString: String = {
+    val args = argTypes.map(_.map(_.simpleString).getOrElse("?"))
+    val shown = if (variableArity) args.init :+ (args.last + "...") else args
+    s"(${shown.mkString(", ")}) -> ${returnType.simpleString} " +
+      s"(intermediate ${intermediateType.simpleString})"
+  }
+}
+
+/**
  * The RPC functions of the libraries loaded through `rpcLibraryPaths`, as exported by the native
- * RPC function registry on the driver. Native code calls [[registerRPCFunction]] by this class
- * path; keep it stable.
+ * RPC function registry on the driver, and the aggregate functions those libraries registered.
+ * Native code calls [[registerRPCFunction]] by this class path; keep it stable.
  */
 object RPCFunctionResolver extends Logging {
   private val signatures = mutable.LinkedHashMap[String, mutable.ListBuffer[RPCFunctionSignature]]()
+  private val aggregateSignatures =
+    mutable.LinkedHashMap[String, mutable.ListBuffer[RPCAggregateFunctionSignature]]()
 
   /**
    * Builds the placeholder expression of a resolved call. The RPC component sets it, so that the
@@ -93,7 +117,64 @@ object RPCFunctionResolver extends Logging {
     logInfo(s"Registered RPC function: $name$signature")
   }
 
+  // Called by JNI.
+  def registerRPCAggregateFunction(
+      name: String,
+      returnType: Array[Byte],
+      intermediateType: Array[Byte],
+      concreteArgTypes: Array[Byte],
+      argIsConcrete: Array[Boolean],
+      variableArity: Boolean): Unit = {
+    val concrete = ConverterUtils.parseFromBytes(concreteArgTypes).dataType match {
+      case s: StructType => s.fields.map(_.dataType).iterator
+      case other => throw new IllegalArgumentException(s"Expected a struct, got $other")
+    }
+    val argTypes = argIsConcrete.map(isConcrete => if (isConcrete) Some(concrete.next()) else None)
+    registerRPCAggregateFunction(
+      name,
+      RPCAggregateFunctionSignature(
+        ConverterUtils.parseFromBytes(returnType).dataType,
+        ConverterUtils.parseFromBytes(intermediateType).dataType,
+        argTypes.toSeq,
+        variableArity)
+    )
+  }
+
+  def registerRPCAggregateFunction(name: String, signature: RPCAggregateFunctionSignature): Unit =
+    synchronized {
+      aggregateSignatures.getOrElseUpdate(name, mutable.ListBuffer()) += signature
+      logInfo(s"Registered RPC library aggregate function: $name$signature")
+    }
+
   def names: Seq[String] = synchronized(signatures.keys.toSeq)
+
+  def aggregateNames: Seq[String] = synchronized(aggregateSignatures.keys.toSeq)
+
+  def aggregateSignaturesOf(name: String): Seq[RPCAggregateFunctionSignature] =
+    synchronized(aggregateSignatures.get(name).map(_.toList).getOrElse(Nil))
+
+  /**
+   * A call of the aggregate function `name`: Gluten's [[UserDefinedAggregateFunction]], which runs
+   * natively in the hash aggregation, in its partial and final steps through the function's
+   * companion functions. The first signature with this arity gives the return and the intermediate
+   * type; native validation checks the argument types.
+   */
+  def aggregateCall(name: String, children: Seq[Expression]): UserDefinedAggregateFunction = {
+    val all = aggregateSignaturesOf(name)
+    val signature = all.find(_.arityMatches(children.size)).getOrElse {
+      throw analysisError(
+        s"Aggregate function $name takes no ${children.size} arguments. " +
+          s"Signatures: ${all.mkString("; ")}")
+    }
+    val buffer = signature.intermediateType match {
+      case StructType(fields) =>
+        fields.toSeq.zipWithIndex.map {
+          case (f, i) => AttributeReference(s"agg_inter_$i", f.dataType, f.nullable)()
+        }
+      case t => Seq(AttributeReference("agg_inter", t)())
+    }
+    UserDefinedAggregateFunction(name, signature.returnType, nullable = true, children, buffer)
+  }
 
   def signaturesOf(name: String): Seq[RPCFunctionSignature] =
     synchronized(signatures.get(name).map(_.toList).getOrElse(Nil))
@@ -135,16 +216,20 @@ object RPCFunctionResolver extends Logging {
     new AnalysisException("_LEGACY_ERROR_TEMP_1332", Map("errorMessage" -> message))
 
   /**
-   * One Spark function per RPC function, with the same filters as
+   * One Spark function per RPC function and per aggregate function, with the same filters as
    * [[UDFResolver.getFunctionDescriptions]]: names with a dot, names that shadow a Spark built-in,
-   * and names that differ only in case are skipped, and so are reserved names.
+   * and names that differ only in case are skipped, and so are reserved names. An aggregate
+   * function whose name is also an RPC function's is skipped.
    */
   def getFunctionDescriptions: Seq[FunctionDescription] = {
     val build = callBuilder match {
       case Some(b) => b
       case None => return Nil
     }
-    val candidates = names.filterNot(_.contains(".")).filterNot(isReserved).sorted
+    val rpcNames = names.toSet
+    val aggregates = aggregateNames.filterNot(rpcNames).toSet
+    val candidates =
+      (names ++ aggregates).filterNot(_.contains(".")).filterNot(isReserved).sorted
     val byLowerCase = candidates.groupBy(_.toLowerCase(Locale.ROOT))
 
     val (ambiguous, distinct) =
@@ -169,11 +254,13 @@ object RPCFunctionResolver extends Logging {
 
     injectable.map {
       name =>
-        (
-          FunctionIdentifier(name),
-          new ExpressionInfo(getClass.getName, name),
-          (children: Seq[Expression]) =>
-            build(name, children, resolveReturnType(name, children.size)))
+        val builder: Seq[Expression] => Expression =
+          if (aggregates(name)) {
+            children => aggregateCall(name, children)
+          } else {
+            children => build(name, children, resolveReturnType(name, children.size))
+          }
+        (FunctionIdentifier(name), new ExpressionInfo(getClass.getName, name), builder)
     }
   }
 }

@@ -19,6 +19,7 @@
 
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -43,6 +44,11 @@ class RpcLibraryLoader {
   // function registry.
   std::vector<std::string> load(const std::string& commaSeparatedPaths);
 
+  // The aggregate functions the loaded libraries registered, without their
+  // companion functions, in name order. A library registers them in Velox's
+  // aggregate function registry; this is how they are told from the built-ins.
+  std::vector<std::string> aggregateFunctionNames();
+
  private:
   RpcLibraryLoader() = default;
 
@@ -56,6 +62,8 @@ class RpcLibraryLoader {
   // The registerExtensions() functions called so far -> the error each threw,
   // if any.
   std::unordered_map<void (*)(), std::optional<std::string>> calledHooks_;
+  // Aggregate functions that appeared in the registry while a library loaded.
+  std::set<std::string> aggregateFunctionNames_;
 };
 
 } // namespace gluten

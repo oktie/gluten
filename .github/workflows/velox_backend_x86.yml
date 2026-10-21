@@ -1318,6 +1318,7 @@ jobs:
           # of its own: the native backend loads its RPC function libraries once per process.
           for suite in \
               org.apache.spark.sql.expression.RpcLibraryResolverSuite \
+              org.apache.gluten.execution.VeloxRpcAggregateSuite \
               org.apache.gluten.execution.VeloxRpcAnsiSuite \
               org.apache.gluten.execution.VeloxRpcFunctionSuite \
               org.apache.gluten.execution.VeloxRpcRateLimiterSuite; do

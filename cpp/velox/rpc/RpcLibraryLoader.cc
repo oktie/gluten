@@ -18,6 +18,7 @@
 #include "rpc/RpcLibraryLoader.h"
 
 #include <dlfcn.h>
+#include <folly/ScopeGuard.h>
 #include <glog/logging.h>
 
 #include <algorithm>
@@ -25,6 +26,7 @@
 
 #include "utils/Exception.h"
 #include "utils/StringUtil.h"
+#include "velox/exec/Aggregate.h"
 #include "velox/expression/rpc/AsyncRPCFunctionRegistry.h"
 
 namespace gluten {
@@ -38,6 +40,20 @@ std::string dlerrorText() {
   return error != nullptr ? error : "unknown error";
 }
 
+// The names in Velox's aggregate function registry that are not companion
+// functions (_partial, _merge, _extract, _merge_extract).
+std::unordered_set<std::string> registeredAggregateFunctions() {
+  std::unordered_set<std::string> names;
+  facebook::velox::exec::aggregateFunctions().withRLock([&](const auto& functions) {
+    for (const auto& [name, entry] : functions) {
+      if (!entry.metadata.companionFunction) {
+        names.insert(name);
+      }
+    }
+  });
+  return names;
+}
+
 } // namespace
 
 RpcLibraryLoader& RpcLibraryLoader::instance() {
@@ -49,6 +65,15 @@ std::vector<std::string> RpcLibraryLoader::load(const std::string& commaSeparate
   using facebook::velox::exec::rpc::AsyncRPCFunctionRegistry;
   std::lock_guard<std::mutex> lock(mutex_);
   const auto before = AsyncRPCFunctionRegistry::registeredFunctions();
+  const auto aggregatesBefore = registeredAggregateFunctions();
+  // Recorded however the loads end: a library that failed may have registered some first.
+  SCOPE_EXIT {
+    for (const auto& name : registeredAggregateFunctions()) {
+      if (aggregatesBefore.count(name) == 0 && aggregateFunctionNames_.insert(name).second) {
+        LOG(INFO) << "Registered aggregate function from an RPC library: " << name;
+      }
+    }
+  };
   for (const auto& path : splitPaths(commaSeparatedPaths)) {
     loadLibrary(path);
   }
@@ -67,6 +92,11 @@ std::vector<std::string> RpcLibraryLoader::load(const std::string& commaSeparate
     LOG(INFO) << "Registered " << added.size() << " RPC functions: " << names;
   }
   return added;
+}
+
+std::vector<std::string> RpcLibraryLoader::aggregateFunctionNames() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return {aggregateFunctionNames_.begin(), aggregateFunctionNames_.end()};
 }
 
 void RpcLibraryLoader::loadLibrary(const std::string& path) {
