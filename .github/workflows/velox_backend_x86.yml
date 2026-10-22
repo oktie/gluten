@@ -1319,6 +1319,7 @@ jobs:
           for suite in \
               org.apache.spark.sql.expression.RpcLibraryResolverSuite \
               org.apache.gluten.execution.VeloxRpcAnsiSuite \
+              org.apache.gluten.execution.VeloxRpcCancellationSuite \
               org.apache.gluten.execution.VeloxRpcFunctionSuite \
               org.apache.gluten.execution.VeloxRpcRateLimiterSuite; do
             echo "Running $suite"

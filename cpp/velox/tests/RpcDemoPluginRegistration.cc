@@ -21,10 +21,20 @@
 // demo_failing_batch_rpc fails its query from plugin code, so a test can check
 // that the error crosses into libvelox.so. demo_rpc is also a scalar function
 // with the same result, for positions the RPC operator cannot serve.
+// demo_slow_rpc is demo_rpc answering after 30 s, so a test can cancel a query
+// while its calls are outstanding.
 
+#include <condition_variable>
+#include <mutex>
 #include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <folly/futures/Promise.h>
 
 #include "velox/exec/rpc/tests/DemoBatchRPCFunction.h"
+#include "velox/exec/rpc/tests/DemoRPCFunction.h"
 #include "velox/expression/rpc/AsyncRPCFunctionRegistry.h"
 #include "velox/functions/Macros.h"
 #include "velox/functions/Registerer.h"
@@ -41,6 +51,82 @@ struct DemoRpcScalarFunction {
   }
 };
 
+// Answers every row "demo: <arg>" after 30 s, or with an error as soon as the operator closes the
+// function (a cancelled query). Its own promises are always fulfilled, never broken: a broken
+// promise's exception would be freed by another library's copy of the C++ runtime.
+class DemoSlowRPCFunction final : public facebook::velox::exec::rpc::DemoAsyncRPCFunction {
+ public:
+  using RPCResponse = facebook::velox::exec::rpc::RPCResponse;
+
+  ~DemoSlowRPCFunction() override {
+    close();
+  }
+
+  // Called by the operator when it closes, which may be long before the last reference to the
+  // function goes away. Safe to call more than once.
+  void close() noexcept override {
+    std::vector<std::pair<std::string, folly::Promise<RPCResponse>>> pending;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      closed_ = true;
+    }
+    wakeup_.notify_all();
+    if (answerer_.joinable()) {
+      answerer_.join();
+    }
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      pending.swap(pending_);
+    }
+    for (auto& entry : pending) {
+      RPCResponse response;
+      response.setError(facebook::velox::rpc::RPCErrorKind::kTimeout, "cancelled");
+      entry.second.setValue(std::move(response));
+    }
+  }
+
+  std::string name() const override {
+    return "demo_slow_rpc";
+  }
+
+  std::vector<std::pair<facebook::velox::vector_size_t, folly::SemiFuture<RPCResponse>>> dispatchPerRow(
+      const facebook::velox::SelectivityVector& rows,
+      const std::vector<facebook::velox::VectorPtr>& args) override {
+    std::vector<std::pair<facebook::velox::vector_size_t, folly::SemiFuture<RPCResponse>>> results;
+    auto* prompts = args[0]->as<facebook::velox::SimpleVector<facebook::velox::StringView>>();
+    std::lock_guard<std::mutex> lock(mutex_);
+    rows.applyToSelected([&](facebook::velox::vector_size_t row) {
+      folly::Promise<RPCResponse> promise;
+      results.emplace_back(row, promise.getSemiFuture());
+      pending_.emplace_back(prompts->valueAt(row).str(), std::move(promise));
+    });
+    if (!answerer_.joinable()) {
+      answerer_ = std::thread([this] { answerLater(); });
+    }
+    return results;
+  }
+
+ private:
+  void answerLater() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (wakeup_.wait_for(lock, std::chrono::seconds(30), [this] { return closed_; })) {
+      return;
+    }
+    for (auto& pending : pending_) {
+      RPCResponse response;
+      response.setPayload(facebook::velox::exec::rpc::makeTextPayload("demo: " + pending.first));
+      pending.second.setValue(std::move(response));
+    }
+    pending_.clear();
+  }
+
+  std::mutex mutex_;
+  std::condition_variable wakeup_;
+  bool closed_{false};
+  std::vector<std::pair<std::string, folly::Promise<RPCResponse>>> pending_;
+  std::thread answerer_;
+};
+
 } // namespace
 
 extern "C" {
@@ -55,7 +141,10 @@ void registerExtensions() {
   } catch (const std::exception&) {
   }
   using facebook::velox::exec::rpc::AsyncRPCFunctionRegistry;
+  using facebook::velox::exec::rpc::DemoAsyncRPCFunction;
   using facebook::velox::exec::rpc::DemoBatchRPCFunction;
+  AsyncRPCFunctionRegistry::registerFunction(
+      "demo_slow_rpc", []() { return std::make_shared<DemoSlowRPCFunction>(); }, DemoAsyncRPCFunction::signatures());
   AsyncRPCFunctionRegistry::registerFunction(
       "demo_batch_rpc", []() { return std::make_shared<DemoBatchRPCFunction>(); }, DemoBatchRPCFunction::signatures());
   AsyncRPCFunctionRegistry::registerFunction(
