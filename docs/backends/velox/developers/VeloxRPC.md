@@ -112,6 +112,19 @@ register with Velox's function registry, if `rpc.allowScalarFallback` is true.
 In `PER_ROW` mode the operator emits rows as their requests complete, so `RPCEvalExecTransformer`
 reports no output ordering.
 
+## Cancellation, retries and memory
+
+- **Cancellation.** While a task waits on its native pipeline (for example on outstanding RPC
+  calls), Gluten checks the Spark task's kill flag every 100 ms. A killed task (cancelled job or
+  stage, `interruptAll` from Spark Connect) requests the Velox task's cancellation and ends at
+  once, so its slot is free well before the calls would have answered; the RPC operator then closes
+  its function (`AsyncRPCFunction::close()`), which should cancel the requests still open.
+- **Retries.** A failed task is re-run by Spark, and the retry sends its requests again. Set
+  `spark.speculation=false`: a speculative copy sends them twice.
+- **Memory.** The operator's buffers are allocated from the task's memory pool. In `BATCH` mode a
+  `dispatchBatchSize` of `0` holds the task's whole input until its end, so memory grows with the
+  partition; a positive size bounds it to that many rows per request.
+
 ## Metrics
 
 The `RPCEvalExecTransformer` node shows the operator's output rows and time, and its runtime
@@ -136,3 +149,7 @@ summed over tasks by name in the accumulator `RPCEvalExecTransformer.runtimeStat
   at the start of `registerExtensions()`.
 - A function that does not implement `accumulateBatch`/`flushBatch` fails in `BATCH` mode, and
   one that does not implement `dispatchPerRow` fails in `PER_ROW` mode.
+- Fulfil every promise behind the futures a function returns, also when the operator closes early
+  (a cancelled query): complete it with an error from `close()` rather than dropping it. A
+  dropped promise raises folly's `BrokenPromise`, whose exception object may be freed by another
+  library's copy of the C++ runtime and crash the process.
