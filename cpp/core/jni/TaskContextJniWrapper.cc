@@ -35,4 +35,19 @@ int64_t getCurrentSparkTaskAttemptId() {
   return static_cast<int64_t>(id);
 }
 
+bool isCurrentSparkTaskInterrupted() {
+  JavaVM* vm = getJniCommonState()->getJavaVM();
+  JNIEnv* env = nullptr;
+  attachCurrentThreadAsDaemonOrThrow(vm, &env);
+
+  static jclass taskContextJniWrapperClass =
+      createGlobalClassReferenceOrError(env, "Lorg/apache/gluten/task/TaskContextJniWrapper;");
+  static jmethodID isCurrentTaskInterruptedMethod =
+      getStaticMethodIdOrError(env, taskContextJniWrapperClass, "isCurrentTaskInterrupted", "()Z");
+
+  jboolean interrupted = env->CallStaticBooleanMethod(taskContextJniWrapperClass, isCurrentTaskInterruptedMethod);
+  checkException(env);
+  return interrupted == JNI_TRUE;
+}
+
 } // namespace gluten

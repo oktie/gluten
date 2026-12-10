@@ -30,4 +30,13 @@ namespace gluten {
  */
 int64_t getCurrentSparkTaskAttemptId();
 
+/**
+ * Returns true when the current thread's Spark task has been killed (cancelled job or stage,
+ * speculation), by calling back into
+ * org.apache.gluten.task.TaskContextJniWrapper#isCurrentTaskInterrupted via JNI.
+ *
+ * Returns false when there is no Spark TaskContext on the calling thread.
+ */
+bool isCurrentSparkTaskInterrupted();
+
 } // namespace gluten
