@@ -1440,6 +1440,64 @@ core::PlanNodePtr SubstraitToVeloxPlanConverter::toVeloxPlan(const ::substrait::
       nextPlanNodeId(), sortingKeys, sortingOrders, count.value(), false /*isPartial*/, childNode);
 }
 
+core::PlanNodePtr SubstraitToVeloxPlanConverter::toVeloxPlan(const ::substrait::RPCRel& rpcRel) {
+  auto childNode = convertSingleInput<::substrait::RPCRel>(rpcRel);
+  const auto& inputType = childNode->outputType();
+
+  // RPCNode does not evaluate expressions: a Project below it computes them.
+  std::vector<core::TypedExprPtr> args;
+  args.reserve(rpcRel.arguments_size());
+  for (const auto& arg : rpcRel.arguments()) {
+    auto expr = exprConverter_->toVeloxExpr(arg, inputType);
+    const auto* field = dynamic_cast<const core::FieldAccessTypedExpr*>(expr.get());
+    VELOX_USER_CHECK(
+        (field != nullptr && field->isInputColumn()) || expr->isConstantKind(),
+        "RPCRel argument must be an input column or a literal: {}",
+        expr->toString());
+    args.emplace_back(std::move(expr));
+  }
+
+  const auto resultType = SubstraitParser::parseType(rpcRel.output_type());
+  auto call = std::make_shared<core::CallTypedExpr>(resultType, std::move(args), rpcRel.function_name());
+
+  // The result column is appended to the input columns, and named the way a
+  // ProjectRel names its expressions.
+  auto outputColumn = SubstraitParser::makeNodeName(planNodeId_, inputType->size());
+  auto names = inputType->names();
+  auto types = inputType->children();
+  names.emplace_back(outputColumn);
+  types.emplace_back(resultType);
+
+  // validate(RPCRel) rejects a negative size too, but native validation can be turned off
+  // (spark.gluten.sql.enable.native.validation), as for TopNRel above.
+  VELOX_USER_CHECK_GE(
+      rpcRel.dispatch_batch_size(),
+      0,
+      "RPCRel dispatch_batch_size must not be negative, got {} for {}.",
+      rpcRel.dispatch_batch_size(),
+      rpcRel.function_name());
+
+  using facebook::velox::rpc::RPCStreamingMode;
+  const auto streamingMode =
+      rpcRel.streaming_mode() == ::substrait::RPCRel::BATCH ? RPCStreamingMode::kBatch : RPCStreamingMode::kPerRow;
+  auto rpcNode = std::make_shared<core::RPCNode>(
+      nextPlanNodeId(),
+      std::move(childNode),
+      std::move(call),
+      std::move(outputColumn),
+      ROW(std::move(names), std::move(types)),
+      streamingMode,
+      rpcRel.dispatch_batch_size(),
+      // RPCRel has no execution phase: the call runs inline. Velox's deferred phases (SUBMIT, POLL,
+      // COLLECT) split one call over several plan nodes, which Gluten does not plan.
+      "INLINE");
+
+  if (rpcRel.has_common()) {
+    return processEmit(rpcRel.common(), std::move(rpcNode));
+  }
+  return rpcNode;
+}
+
 core::PlanNodePtr SubstraitToVeloxPlanConverter::constructValueStreamNode(
     const ::substrait::ReadRel& readRel,
     int32_t streamIdx) {
@@ -1928,6 +1986,8 @@ core::PlanNodePtr SubstraitToVeloxPlanConverter::toVeloxPlan(const ::substrait::
     return toVeloxPlan(rel.write());
   } else if (rel.has_windowgrouplimit()) {
     return toVeloxPlan(rel.windowgrouplimit());
+  } else if (rel.has_rpc()) {
+    return toVeloxPlan(rel.rpc());
   } else if (rel.has_set()) {
     return toVeloxPlan(rel.set());
   } else {
