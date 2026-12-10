@@ -16,8 +16,10 @@
  */
 #include "WholeStageResultIterator.h"
 #include <folly/executors/CPUThreadPoolExecutor.h>
+#include <folly/executors/InlineExecutor.h>
 #include <folly/executors/thread_factory/NamedThreadFactory.h>
 #include <folly/json.h>
+#include <folly/synchronization/Baton.h>
 #include <folly/system/ThreadName.h>
 #include <optional>
 #include "VeloxBackend.h"
@@ -27,6 +29,7 @@
 #include "compute/delta/DeltaSplit.h"
 #include "compute/delta/DeltaSplitInfo.h"
 #include "config/VeloxConfig.h"
+#include "jni/TaskContextJniWrapper.h"
 #include "operators/functions/IncrementMetricFunction.h"
 #include "utils/ConfigExtractor.h"
 #include "velox/connectors/hive/HiveConfig.h"
@@ -304,9 +307,33 @@ std::shared_ptr<velox::core::QueryCtx> WholeStageResultIterator::createNewVeloxQ
   return ctx;
 }
 
+bool WholeStageResultIterator::moveNextOrCancel() {
+  // A Spark task kill interrupts the task thread, which has no effect while it waits in native
+  // code (e.g. on an asynchronous operator's external calls). Wait in slices and check the kill flag
+  // between them, so that a killed task frees its slot and cancels its outstanding work promptly.
+  constexpr auto kWaitSlice = std::chrono::milliseconds(100);
+  while (true) {
+    velox::ContinueFuture future = velox::ContinueFuture::makeEmpty();
+    if (cursor_->moveNext(&future)) {
+      return true;
+    }
+    if (!future.valid()) {
+      return false;
+    }
+    auto ready = std::make_shared<folly::Baton<>>();
+    std::move(future).via(&folly::InlineExecutor::instance()).thenTry([ready](auto&&) { ready->post(); });
+    while (!ready->try_wait_for(kWaitSlice)) {
+      if (isCurrentSparkTaskInterrupted()) {
+        task_->requestCancel();
+        throw GlutenException("Spark task was killed while waiting for task " + task_->taskId());
+      }
+    }
+  }
+}
+
 std::shared_ptr<ColumnarBatch> WholeStageResultIterator::next() {
   while (true) {
-    if (!cursor_->moveNext()) {
+    if (!moveNextOrCancel()) {
       return nullptr;
     }
     RowVectorPtr vector = cursor_->current();

@@ -101,6 +101,9 @@ class WholeStageResultIterator : public SplitAwareColumnarBatchIterator {
   void requestBarrier() override;
 
  private:
+  /// cursor_->moveNext(), returning early with an exception when the Spark task is killed.
+  bool moveNextOrCancel();
+
   /// Get the Spark confs to Velox query context.
   std::unordered_map<std::string, std::string> getQueryContextConf();
 
