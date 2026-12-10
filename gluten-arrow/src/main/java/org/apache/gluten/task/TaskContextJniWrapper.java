@@ -39,4 +39,14 @@ public final class TaskContextJniWrapper {
     TaskContext tc = TaskContext.get();
     return tc == null ? -1L : tc.taskAttemptId();
   }
+
+  /**
+   * Returns true when the current thread's Spark task has been killed, or {@code false} when there
+   * is no task context on the calling thread. Native code that waits on an external event polls it,
+   * because a thread interrupt does not reach a thread blocked in native code.
+   */
+  public static boolean isCurrentTaskInterrupted() {
+    TaskContext tc = TaskContext.get();
+    return tc != null && tc.isInterrupted();
+  }
 }
